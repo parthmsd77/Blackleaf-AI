@@ -452,6 +452,46 @@ import {
   AgentState,
 } from "https://esm.sh/sarvam-conv-ai-sdk@0.0.42/browser";
 
+// Playback only. These scheduling fields belong to the pinned 0.0.42 SDK.
+class SmoothBrowserAudio extends BrowserAudioInterface {
+  async output(bytes, rate = 16000) {
+    const ctx = this.playbackContext;
+    if (!ctx || !bytes?.byteLength) return;
+    if (ctx.state === "suspended") await ctx.resume();
+    if (ctx !== this.playbackContext || ctx.state === "closed") return;
+
+    // Give each new reply 40 ms of headroom. Don't add more delay
+    // for an isolated late packet in the middle of a sentence.
+    const now = ctx.currentTime;
+    if (this.nextPlayTime === 0 || now - this.nextPlayTime > 0.120) {
+      this.nextPlayTime = now + 0.040;
+    }
+    return super.output(bytes, rate);
+  }
+
+  interrupt() {
+    const ctx = this.playbackContext;
+    const gain = this.outputGainNode?.gain;
+    if (ctx?.state !== "running" || !gain || !this.activeSources?.size) {
+      return super.interrupt();
+    }
+
+    // Fade out over 5 ms on the audio clock, then reset for the next reply.
+    const now = ctx.currentTime;
+    const end = now + 0.005;
+    gain.cancelScheduledValues(now);
+    gain.setValueAtTime(this.outputGain, now);
+    gain.linearRampToValueAtTime(0, end);
+    gain.setValueAtTime(this.outputGain, end + 0.001);
+    for (const source of this.activeSources) {
+      try { source.stop(end); } catch { /* Already stopped. */ }
+    }
+    this.activeSources.clear();
+    this.nextPlayTime = 0;
+  }
+}
+
+
 const WORKER_URL = "https://sarvam-proxy.parthmsd77.workers.dev/";
 const IDLE_LABEL = "Talk to Our Agent";
 const GAIN = 5; // raise if the bars barely move, lower if they hit the ceiling
@@ -498,7 +538,7 @@ async function startCall() {
         input_sample_rate: 16000,
         output_sample_rate: 16000,
       },
-      audioInterface: new BrowserAudioInterface(),
+      audioInterface: new SmoothBrowserAudio(),
       stateCallback: (s) => {
         if (s === AgentState.CONNECTED || s === AgentState.LISTENING || s === AgentState.SPEAKING) {
           btn.textContent = "End call"; btn.classList.add("on"); btn.disabled = false; waveOn();
